@@ -338,7 +338,7 @@ final class CaptureLibraryModel {
             let matches = await Task.detached(priority: .userInitiated) {
                 scoped.filter { item in
                     let text = corpus[item.id] ?? CaptureLibrarySearch.document(for: item, analysis: analyses[item.id])
-                    return tokens.allSatisfy(text.contains)
+                    return CaptureLibrarySearch.matches(text, tokens: tokens)
                 }
             }.value
             guard !Task.isCancelled else { return }

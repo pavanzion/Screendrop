@@ -4,6 +4,7 @@
 //
 
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Library search: every word of the query has to appear somewhere in a
@@ -13,8 +14,35 @@ import Foundation
 nonisolated enum CaptureLibrarySearch {
     private static let folding: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
 
+    /// Folded text is also NFC and stored as native UTF-8, so `matches`
+    /// can compare bytes: canonically equivalent spellings ("é" as one
+    /// scalar or as "e" plus a combining accent) end up with the same bytes,
+    /// and reading the UTF-8 never copies a bridged string.
     static func fold(_ text: String) -> String {
-        text.folding(options: folding, locale: nil)
+        var folded = text.folding(options: folding, locale: nil).precomposedStringWithCanonicalMapping
+        folded.makeContiguousUTF8()
+        return folded
+    }
+
+    /// Whether every token appears in the document. Both must come from
+    /// `fold`/`tokens`. Compares UTF-8 bytes, which is many times faster
+    /// than `String.contains` on long OCR text; the one difference is that
+    /// a token may match inside a grapheme cluster (a letter under an
+    /// enclosing mark, part of an emoji sequence), which only finds more.
+    static func matches(_ document: String, tokens: [String]) -> Bool {
+        var document = document
+        return document.withUTF8 { haystack in
+            tokens.allSatisfy { token in
+                var token = token
+                return token.withUTF8 { needle in
+                    guard !needle.isEmpty else { return true }
+                    guard needle.count <= haystack.count,
+                          let haystackStart = haystack.baseAddress,
+                          let needleStart = needle.baseAddress else { return false }
+                    return memmem(haystackStart, haystack.count, needleStart, needle.count) != nil
+                }
+            }
+        }
     }
 
     static func tokens(_ query: String) -> [String] {
