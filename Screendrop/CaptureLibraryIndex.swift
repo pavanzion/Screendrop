@@ -7,6 +7,7 @@ import Accelerate
 import AppKit
 import CryptoKit
 import Observation
+import Synchronization
 import Vision
 
 /// Keeps an analysis for every capture: the text inside it, a category and
@@ -261,14 +262,39 @@ actor CaptureLibraryIndexStore {
 
     func loadAll() -> [String: CaptureAnalysis] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        let decoder = JSONDecoder()
-        var result: [String: CaptureAnalysis] = [:]
-        for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let analysis = try? decoder.decode(CaptureAnalysis.self, from: data) else { continue }
-            result[analysis.id] = analysis
+        return Self.decodeAll(files.filter { $0.pathExtension == "json" })
+    }
+
+    /// Reads and decodes the files across every core. Each worker decodes a
+    /// contiguous run of files one at a time with its own decoder, so only
+    /// one file's bytes per worker are alive at once. Runs are merged in
+    /// file order, so a duplicate ID resolves exactly as a serial loop would.
+    /// Unreadable or undecodable files are skipped.
+    nonisolated static func decodeAll(_ files: [URL]) -> [String: CaptureAnalysis] {
+        let runCount = min(files.count, ProcessInfo.processInfo.activeProcessorCount * 4)
+        guard runCount > 0 else { return [:] }
+        let runLength = (files.count + runCount - 1) / runCount
+        let runs = Mutex([[CaptureAnalysis]](repeating: [], count: runCount))
+        DispatchQueue.concurrentPerform(iterations: runCount) { run in
+            let decoder = JSONDecoder()
+            var decoded: [CaptureAnalysis] = []
+            for file in files[min(run * runLength, files.count)..<min((run + 1) * runLength, files.count)] {
+                guard let analysis = autoreleasepool(invoking: {
+                    (try? Data(contentsOf: file)).flatMap { try? decoder.decode(CaptureAnalysis.self, from: $0) }
+                }) else { continue }
+                decoded.append(analysis)
+            }
+            runs.withLock { $0[run] = decoded }
         }
-        return result
+        return runs.withLock { runs in
+            var result: [String: CaptureAnalysis] = [:]
+            result.reserveCapacity(runs.reduce(0) { $0 + $1.count })
+            for run in runs {
+                for analysis in run { result[analysis.id] = analysis }
+            }
+            runs = []
+            return result
+        }
     }
 
     func save(_ analysis: CaptureAnalysis, featurePrint: Data?) {
