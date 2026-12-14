@@ -1,4 +1,3 @@
-import Accelerate
 import AVFoundation
 import AudioToolbox
 import MediaToolbox
@@ -101,46 +100,11 @@ nonisolated enum RecordingAudioGain {
 
     private final class EnvelopeState {
         let spans: [EnvelopeSpan]
-        /// Spans whose gain never changes across them. A run of frames
-        /// inside one takes a single lookup instead of one per frame.
-        let isFlat: [Bool]
-        /// True when every span ends before the next begins. Only then is
-        /// a lookup's answer independent of where the cursor stood, which
-        /// the flat-run shortcut relies on.
-        let isOrdered: Bool
         var format = AudioStreamBasicDescription()
         /// Where the last lookup landed; audio arrives in order, so the
         /// next one is almost always the same span or the one after.
         var cursor = 0
-        /// Each frame's gain for the buffer being processed, and the same
-        /// widened for 64-bit audio. Sized in `prepare`, so the render
-        /// callback never allocates.
-        private(set) var capacity = 0
-        private(set) var gains = UnsafeMutablePointer<Float>.allocate(capacity: 0)
-        private(set) var wideGains = UnsafeMutablePointer<Double>.allocate(capacity: 0)
-
-        init(spans: [EnvelopeSpan]) {
-            self.spans = spans
-            // -0 is left out: -0 + 0 is +0, so the ramp formula would not
-            // return it unchanged.
-            isFlat = spans.map { $0.startGain == $0.endGain && !($0.startGain == 0 && $0.startGain.sign == .minus) }
-            isOrdered = zip(spans, spans.dropFirst()).allSatisfy { $0.end <= $1.start }
-            reserve(frames: 4096)
-        }
-
-        deinit {
-            gains.deallocate()
-            wideGains.deallocate()
-        }
-
-        func reserve(frames: Int) {
-            guard frames > capacity else { return }
-            gains.deallocate()
-            wideGains.deallocate()
-            gains = .allocate(capacity: frames)
-            wideGains = .allocate(capacity: frames)
-            capacity = frames
-        }
+        init(spans: [EnvelopeSpan]) { self.spans = spans }
 
         func gain(at time: Double) -> Float {
             guard !spans.isEmpty else { return 1 }
@@ -153,59 +117,6 @@ nonisolated enum RecordingAudioGain {
             if time >= span.end { return span.endGain }
             let progress = Float((time - span.start) / max(span.end - span.start, 0.000_001))
             return span.startGain + (span.endGain - span.startGain) * progress
-        }
-
-        /// Fills `gains[0..<count]` with the gain of frames `first...`,
-        /// frame `f` sounding at `start + f * step`: exactly what calling
-        /// `gain(at:)` for each frame gives. Reports whether any frame is
-        /// at unity (left untouched) and whether any is not.
-        func fillGains(first: Int, count: Int, start: Double, step: Double) -> (hasUnity: Bool, hasChange: Bool) {
-            var hasUnity = false, hasChange = false
-            var frame = 0
-            while frame < count {
-                let level = gain(at: start + Double(first + frame) * step)
-                var end = frame + 1
-                if isOrdered, !spans.isEmpty, isFlat[cursor] {
-                    if cursor == spans.count - 1 {
-                        // The last span holds its level for good.
-                        end = count
-                    } else {
-                        // Every later frame before this span's end lands
-                        // in it too. Guess where that is, then settle it
-                        // with the same arithmetic the lookup uses.
-                        let limit = spans[cursor].end
-                        let estimate = ((limit - start) / step).rounded(.up) - Double(first)
-                        var guess = estimate.isFinite ? Int(min(Double(count), max(Double(end), estimate))) : count
-                        while guess > end, start + Double(first + guess - 1) * step >= limit { guess -= 1 }
-                        while guess < count, start + Double(first + guess) * step < limit { guess += 1 }
-                        end = guess
-                    }
-                }
-                if end - frame == 1 {
-                    gains[frame] = level
-                } else {
-                    var value = level
-                    vDSP_vfill(&value, gains + frame, 1, vDSP_Length(end - frame))
-                }
-                if level == 1 { hasUnity = true } else { hasChange = true }
-                frame = end
-            }
-            return (hasUnity, hasChange)
-        }
-    }
-
-    /// Calls `body` with each run `lower..<upper` of frames whose gain
-    /// isn't 1. Unity frames are skipped, not multiplied by 1, so samples
-    /// beyond -1...1 pass through them unclamped, as they always have.
-    private static func forEachChangedRun(_ gains: UnsafePointer<Float>, count: Int, hasUnity: Bool,
-                                          _ body: (_ lower: Int, _ upper: Int) -> Void) {
-        guard hasUnity else { body(0, count); return }
-        var frame = 0
-        while frame < count {
-            while frame < count, gains[frame] == 1 { frame += 1 }
-            let lower = frame
-            while frame < count, gains[frame] != 1 { frame += 1 }
-            if frame > lower { body(lower, frame) }
         }
     }
 
@@ -223,10 +134,9 @@ nonisolated enum RecordingAudioGain {
             finalize: { tap in
                 Unmanaged<EnvelopeState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
             },
-            prepare: { tap, maxFrames, format in
+            prepare: { tap, _, format in
                 let state = Unmanaged<EnvelopeState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
                 state.format = format.pointee
-                state.reserve(frames: Int(maxFrames))
             },
             unprepare: nil,
             process: { tap, frames, _, buffers, framesOut, flagsOut in
@@ -246,73 +156,34 @@ nonisolated enum RecordingAudioGain {
                 let isSigned = format.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0
                 let bits = format.mBitsPerChannel
 
-                let bytesPerSample = Int(bits / 8)
-                guard bytesPerSample > 0 else { return }
-                let bufferList = UnsafeMutableAudioBufferListPointer(buffers)
-
-                // Gains are worked out once per frame and shared by every
-                // buffer (one per channel when non-interleaved), in chunks
-                // as long as the scratch space prepared for them.
-                let chunkLength = max(state.capacity, 1)
-                var chunkStart = 0
-                while chunkStart < count {
-                    let chunkCount = min(chunkLength, count - chunkStart)
-                    let (hasUnity, hasChange) = state.fillGains(first: chunkStart, count: chunkCount,
-                                                                start: start, step: step)
-                    chunkStart += chunkCount
-                    guard hasChange else { continue }
-                    let first = chunkStart - chunkCount
-                    let gains = state.gains
-
-                    for buffer in bufferList {
-                        guard let data = buffer.mData else { continue }
-                        let channels = max(1, Int(buffer.mNumberChannels))
-                        let available = Int(buffer.mDataByteSize) / (bytesPerSample * channels)
-                        let usable = min(chunkCount, available - first)
-                        guard usable > 0 else { continue }
-                        let base = first * channels
-
-                        forEachChangedRun(gains, count: usable, hasUnity: hasUnity) { lower, upper in
-                            let length = upper - lower
-                            let offset = base + lower * channels
+                for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+                    guard let data = buffer.mData else { continue }
+                    let channels = max(1, Int(buffer.mNumberChannels))
+                    let bytesPerSample = Int(bits / 8)
+                    guard bytesPerSample > 0 else { continue }
+                    let available = Int(buffer.mDataByteSize) / (bytesPerSample * channels)
+                    for frame in 0..<min(count, available) {
+                        let gain = state.gain(at: start + Double(frame) * step)
+                        if gain == 1 { continue }
+                        for channel in 0..<channels {
+                            let index = frame * channels + channel
                             if isFloat, bits == 32 {
-                                let samples = data.assumingMemoryBound(to: Float.self) + offset
-                                for channel in 0..<channels {
-                                    vDSP_vmul(samples + channel, channels, gains + lower, 1,
-                                              samples + channel, channels, vDSP_Length(length))
-                                }
-                                var low: Float = -1, high: Float = 1
-                                vDSP_vclip(samples, 1, &low, &high, samples, 1, vDSP_Length(length * channels))
+                                let samples = data.assumingMemoryBound(to: Float.self)
+                                samples[index] = min(1, max(-1, samples[index] * gain))
                             } else if isFloat, bits == 64 {
-                                let samples = data.assumingMemoryBound(to: Double.self) + offset
-                                let wide = state.wideGains + lower
-                                vDSP_vspdp(gains + lower, 1, wide, 1, vDSP_Length(length))
-                                for channel in 0..<channels {
-                                    vDSP_vmulD(samples + channel, channels, wide, 1,
-                                               samples + channel, channels, vDSP_Length(length))
-                                }
-                                var low = -1.0, high = 1.0
-                                vDSP_vclipD(samples, 1, &low, &high, samples, 1, vDSP_Length(length * channels))
-                            } else {
-                                // Integer audio stays scalar (see `makeTap`).
-                                for frame in lower..<upper {
-                                    let gain = gains[frame]
-                                    for channel in 0..<channels {
-                                        let index = base + frame * channels + channel
-                                        if isSigned, bits == 16 {
-                                            let samples = data.assumingMemoryBound(to: Int16.self)
-                                            samples[index] = Int16(min(Double(Int16.max), max(Double(Int16.min), Double(samples[index]) * Double(gain))))
-                                        } else if isSigned, bits == 32 {
-                                            let samples = data.assumingMemoryBound(to: Int32.self)
-                                            samples[index] = Int32(min(Double(Int32.max), max(Double(Int32.min), Double(samples[index]) * Double(gain))))
-                                        } else if gain < 0.000_1 {
-                                            // A format this can't scale still goes
-                                            // silent where it should: mute must never
-                                            // let sound through.
-                                            memset(data + index * bytesPerSample, 0, bytesPerSample)
-                                        }
-                                    }
-                                }
+                                let samples = data.assumingMemoryBound(to: Double.self)
+                                samples[index] = min(1, max(-1, samples[index] * Double(gain)))
+                            } else if isSigned, bits == 16 {
+                                let samples = data.assumingMemoryBound(to: Int16.self)
+                                samples[index] = Int16(min(Double(Int16.max), max(Double(Int16.min), Double(samples[index]) * Double(gain))))
+                            } else if isSigned, bits == 32 {
+                                let samples = data.assumingMemoryBound(to: Int32.self)
+                                samples[index] = Int32(min(Double(Int32.max), max(Double(Int32.min), Double(samples[index]) * Double(gain))))
+                            } else if gain < 0.000_1 {
+                                // A format this can't scale still goes
+                                // silent where it should: mute must never
+                                // let sound through.
+                                memset(data + index * bytesPerSample, 0, bytesPerSample)
                             }
                         }
                     }
